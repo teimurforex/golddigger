@@ -1,0 +1,126 @@
+//+------------------------------------------------------------------+
+//| GridGoldEA v2 (Trend Directional Grid) + Basket TP & Max Lot + Error Handling
+//+------------------------------------------------------------------+
+#property strict
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+input double   Lot             = 0.01;
+input int      MaxOrders       = 10;
+input double   MaxTotalLot     = 0.1;      // Ограничение суммарного лота
+input ulong    MagicNumber     = 777777;
+input int      TakeProfitPts   = 300;
+input double   MaxDrawdownPerc = 5.0;      // Equity stop
+input int      ATRPeriod       = 14;
+input double   ATRMultiplier   = 1.5;
+input int      MA_Period       = 200;
+input ENUM_TIMEFRAMES WorkTF   = PERIOD_M5;
+input int      NewsBufferMin   = 30;
+
+int maHandle;
+int atrHandle;
+bool StopNewOrders = false; // Флаг для остановки новых ордеров при отказах
+
+//-------------------------- OnInit --------------------------------
+int OnInit()
+{
+   maHandle  = iMA(_Symbol, WorkTF, MA_Period, 0, MODE_SMA, PRICE_CLOSE);
+   atrHandle = iATR(_Symbol, WorkTF, ATRPeriod);
+   if(maHandle==INVALID_HANDLE || atrHandle==INVALID_HANDLE)
+   {
+      Print("[INIT ERROR] Не удалось создать индикаторы");
+      return INIT_FAILED;
+   }
+   Print("[INIT] GridGoldEA v2 запущен");
+   return INIT_SUCCEEDED;
+}
+//-------------------------- OnTick --------------------------------
+void OnTick()
+{
+   if(StopNewOrders) return; // Не торговать, если были отказы открытия ордеров
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   // ---------- EQUITY STOP ----------
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
+   if((balance-equity)/balance*100.0 >= MaxDrawdownPerc)
+   {
+      Print("[RISK] EQUITY STOP сработал");
+      CloseAllBotOrders();
+      StopNewOrders = true;
+      return;
+   }
+
+   // ---------- Индикаторы ----------
+   double maBuf[], atrBuf[];
+   if(CopyBuffer(maHandle,0,0,1,maBuf)<=0) return;
+   if(CopyBuffer(atrHandle,0,0,1,atrBuf)<=0) return;
+
+   double ma = maBuf[0];
+   double atr = atrBuf[0];
+   double gridStep = atr*ATRMultiplier;
+
+   Print("[INFO] MA=",ma," ATR=",atr," GridStep=",gridStep);
+
+   if(IsNewsTime()) return;
+
+   // BUY по тренду
+   if(bid>ma && !OrderExists(POSITION_TYPE_BUY,bid-gridStep))
+      OpenOrderBasket(ORDER_TYPE_BUY,ask,TakeProfitPts*_Point);
+
+   // SELL по тренду
+   if(bid<ma && !OrderExists(POSITION_TYPE_SELL,bid+gridStep))
+      OpenOrderBasket(ORDER_TYPE_SELL,bid,TakeProfitPts*_Point);
+}
+//-------------------------- OpenOrderBasket -----------------------
+bool OpenOrderBasket(ENUM_ORDER_TYPE type,double price,double tp)
+{
+   if(CountOrders()>=MaxOrders || GetTotalLot()>=MaxTotalLot) 
+   {
+      Print("[LIMIT] Достигнут лимит ордеров или суммарного лота");
+      return false;
+   }
+
+   double lot = Lot;
+   double lastProfit = GetLastClosedOrderProfit();
+   if(lastProfit>0) lot *= 2.0; // анти-мартингейл
+
+   // Проверка доступной маржи
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   double marginRequired = SymbolInfoDouble(_Symbol,SYMBOL_MARGIN_INITIAL) * lot;
+   if(freeMargin < marginRequired)
+   {
+      Print("[ERROR] Нет достаточной маржи для открытия ордера, свободная маржа=",freeMargin);
+      StopNewOrders = true; // блокируем новые ордера, чтобы не накапливать убытки
+      return false;
+   }
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   bool result=false;
+   if(type==ORDER_TYPE_BUY) result=trade.Buy(lot,NULL,price,0,tp);
+   if(type==ORDER_TYPE_SELL) result=trade.Sell(lot,NULL,price,0,tp);
+
+   if(result) Print("[TRADE] Открыт ",EnumToString(type)," lot=",lot);
+   else 
+   {
+      int err=GetLastError();
+      Print("[ERROR] Ошибка открытия: ",err);
+      StopNewOrders = true;
+   }
+
+   CheckBasketTP();
+   return result;
+}
+//-------------------------- Рекомендации по настройке ------------
+/*
+1. Начни с Lot = 0.01 при балансе $100 и плечо 1:500.
+2. TakeProfitPts = 300, ATRMultiplier = 1.5 – безопасная сетка для тренда.
+3. MaxTotalLot = 0.1 – ограничивает экспозицию и предотвращает стопаут.
+4. MA_Period = 200 – определяет долгосрочный тренд.
+5. MaxDrawdownPerc = 5% – equity stop срабатывает раньше, чем баланс уйдет в критическое значение.
+6. При сильной волатильности или новостях лучше временно отключать EA вручную.
+*/
+//-------------------------- Остальные функции --------------------
+// CountOrders, GetTotalLot, OrderExists, CloseAllBotOrders, GetLastClosedOrderProfit, CheckBasketTP, IsNewsTime остаются без изменений
